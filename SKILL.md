@@ -32,6 +32,11 @@ Before editing or auditing, record and verify these concrete inputs:
 - **Power / IO / Touch pull-up voltage domains** and **fab stackup/design rules**.
 - **Before/After Lock Snapshot**: Record board outline geometry (`Layer 11`) and locked connector IDs, `X`, `Y`, `rotation`, and `layer` at the start; re-read and diff them at the end. **Never** move or resize user-locked objects by even `0.1 mil`.
 
+### 0.4 Anti-Laziness Gate: Mandatory Full Re-Check Before Completion (严禁只做部分/严禁偷懒)
+- **Zero partial execution**: NEVER execute only 1–2 rules, skip the remaining rules, or dump unverified work on the user to manually review.
+- **Live read-back mandatory**: After your **final** edit (and before reporting done), you **MUST** execute [scripts/audit_pcb_rules.js](./scripts/audit_pcb_rules.js) against the live EasyEDA Pro PCB to programmatically re-verify **EVERY** rule from live geometry (never from memory or intent).
+- **Fix-and-reverify loop**: In `design` (and for all in-scope rules in `repair`), if ANY automated check returns `FAIL` (e.g., MIPI width change after via, unpaired vias, 90° corner, power/inductor clearance, silkscreen angle conflict, DRC error), you **MUST** fix it and re-run `scripts/audit_pcb_rules.js` + DRC + screenshot inspection until every applicable item passes — do not stop early.
+
 ---
 
 ## 1. Pre-Design Mechanical & Schematic Rules
@@ -76,15 +81,19 @@ Before editing or auditing, record and verify these concrete inputs:
    - Record effective `h / Er / t / soldermask` assumptions, transmission-line model, param sources, and model validity bounds (`in_range`, Kirschning–Jansen `0.1 <= W/h <= 10`, `0.1 <= S/h <= 10`, `1 <= Er <= 18`). **Never** report solver residual as fabricated PCB impedance accuracy; production builds must be cross-checked against the fab's stackup & impedance calculator.
    - Emitted JS runs all read-only pre-checks before any write, scopes updates strictly to `--layer-keys` (leaving unrelated layer rows untouched), checks existing `minValue`/`maxValue` bounds, verifies full `(name, positiveNet, negativeNet)` and rule read-back, checks `save() === true`, and reports exact `partialChanges` on mid-flight failure.
    - *Conditional rule of thumb*: On 2-layer `1.6 mm` boards, CPWG (`G ≈ 6~10 mil`) is typically acceptable only for short, low/mid **per-lane** rate MIPI (e.g., `<= 300 Mbps/lane`); for `> 500 Mbps/lane`, recommend a 4-layer stackup (`JLC04161H-3313` or `7628`) — never treat this heuristic as a pass/fail gate.
-2. **Board-Wide 45° Routing Style**:
+2. **Strict Constant MIPI Trace Width (严禁 MIPI 线中途或过孔后变线宽)**:
+   - Every segment of every MIPI differential pair (`P` and `N`, across Top and Bottom layers, **before AND after every via**, including fanout and serpentine segments) **MUST** use the **exact same constant trace width** (`W`).
+   - **Strictly forbidden** to start a MIPI trace at e.g. `10 mil` and change to `6 mil` or `8 mil` after passing through a via or mid-route.
+   - Programmatically verified via `scripts/audit_pcb_rules.js`: every `MIPI_*` net must have `uniqueWidths.length === 1` and `width(P) === width(N)` (impedance continuity requires uniform width end-to-end).
+3. **Board-Wide 45° Routing Style**:
    - **Default routing rule**: **ALL traces on the board** (power, backlight, control, touch, MIPI) avoid 90° right-angle corners and overlapping traces, using **45° chamfered corners** (without adding unnecessary vias or breaking high-speed reference planes for low-speed aesthetics).
-3. **Sourced Skew Budget & Stop-Tuning Rule**:
+4. **Sourced Skew Budget & Stop-Tuning Rule**:
    - Distinguish **intra-pair P/N skew**, **data-to-clock skew**, **lane-to-lane skew**, and **end-to-end link budget** (host + adapter + FPC + panel).
    - Default conservative intra-pair target is `<= 5 mil` unless endpoint docs specify otherwise (e.g., ESP32-P4 `<= 10 mil`, TI SN65DPHY440SS `<= 5 mil`); always record the **source** of the limit.
    - **Once the project skew budget is met, stop tuning** — do **not** add unnecessary serpentines, extra layer transitions, or damage reference planes just to force a display readout to `0.0 mil`. Compensate near the mismatch point and re-check local spacing/coupling.
-4. **Paired Layer Transitions & Minimized Vias**:
+5. **Paired Layer Transitions & Minimized Vias**:
    - Minimize layer transitions where practical. When transitions are required, keep P and N **strictly paired** in via count, drill/pad size, start/end layers, and surrounding reference environment, with nearby **GND return vias**.
-5. **Per-Segment Reference Plane & Return-Path Verification (逐段参考地核验)**:
+6. **Per-Segment Reference Plane & Return-Path Verification (逐段参考地核验)**:
    - Low-speed signals (`LCM_RST`, `VLED_A`, `LED_K`, `TP_*`) must not parallel MIPI closely or cut through the MIPI via corridor; route them via perimeter or unused connector interior space and fill cleared corridors with **GND shielding vias**.
    - **For every MIPI segment**, explicitly check:
      - Signal layer and which GND plane serves as its reference;
@@ -110,13 +119,15 @@ Before editing or auditing, record and verify these concrete inputs:
      - At completion, separate DRC results into: **(a) Target issues fixed**, **(b) Newly introduced issues (MUST be 0)**, and **(c) Pre-existing out-of-scope issues (untouched)**.
      - A targeted repair can conclude as **`TASK_COMPLETED` (修复完成)** while still reporting **`NOT_SIGNED_OFF` (整板制造验收未通过)** if pre-existing out-of-scope DRC issues remain — never silently expand scope just to hide unrelated pre-existing warnings.
 
-### Mandatory Final Verification Report Format
-Always conclude with a structured status report covering:
+### Mandatory Final Verification Report Format (Evidence Required — Run `scripts/audit_pcb_rules.js` First)
+Before declaring completion, run [scripts/audit_pcb_rules.js](./scripts/audit_pcb_rules.js) on the live saved PCB and conclude with this complete evidence report (every item must show measured values and `PASS` / `FAIL` / `NOT_CHECKED` — never omit items or claim pass without live read-back):
 1. **Task Status & Sign-Off Verdict**: Explicitly separate **Task Status** (`TASK_COMPLETED` / `TASK_BLOCKED`) from **Design Sign-Off** (`SIGNED_OFF` / `NOT_SIGNED_OFF`). If any mandatory check is `NOT_CHECKED` or `FAIL`, sign-off MUST be **`NOT_SIGNED_OFF`**.
 2. **Connectivity & DRC**: ratline count, DRC errors/warnings, rule configuration name (in `repair` mode: target fixed / newly introduced / pre-existing out-of-scope).
-3. **Differential Pairs**: pair list, P/N lengths, intra-pair & inter-pair skew (with budget source), via counts/layers.
-4. **Reference Plane**: per-segment reference continuity, any crossings/splits, return-path vias, CPWG `G` status.
-5. **Impedance**: parameter sources, model, estimated `Zdiff`/`Z0`, validity bounds, and EDA rule read-back status.
-6. **Mechanical Lock Diff**: before vs. after comparison of board outline and locked connectors (`U1`/`U2`).
-7. **Visual Inspection**: full-board & key local screenshots checked.
-8. **Unfinished / `NOT_CHECKED` / `FAIL`**: explicit list with reasons.
+3. **MIPI Constant Width & Differential Pairs**: `uniqueWidths` per MIPI net across L1/L2 (must be 1 value, zero width change before/after vias), pair list, P/N lengths, intra-pair & inter-pair skew (with budget source), via counts/sizes/layers.
+4. **Board-Wide 45° Routing & Noise Isolation**: count of 90° corners across ALL tracks (`= 0`), measured min same-layer clearance from MIPI to `L1`/`D1`/`SW`/power traces (`>= 20~30 mil`).
+5. **Reference Plane**: per-segment reference continuity, any cross-layer crossings/splits under MIPI, return-path vias, CPWG `G` status.
+6. **Impedance**: parameter sources, model, estimated `Zdiff`/`Z0`, validity bounds, and EDA rule read-back status.
+7. **Silkscreen & Teardrops**: orientation angles per side (unified, no `90°`/`270°` mix), keepout off pads/bodies, Pin-1/last-pin markings on all connectors, 6-field display spec block present, teardrop status.
+8. **Mechanical Lock Diff**: before vs. after comparison of board outline and locked connectors (`U1`/`U2`, `0.0 mil` delta).
+9. **Visual Inspection**: full-board & key local screenshots checked via `read_file`.
+10. **Unfinished / `NOT_CHECKED` / `FAIL`**: explicit list with reasons.
