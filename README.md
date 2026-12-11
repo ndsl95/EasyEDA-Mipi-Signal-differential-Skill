@@ -158,7 +158,7 @@ python scripts/calc_impedance.py --stackup-json stackup.json --target 100 --pair
 将本仓库克隆或复制到项目根目录的 `.agents/skills/mipi-adapter-pcb-design/` 下：
 
 ```bash
-git clone https://github.com/ndsl95/-EDA-Skill.git .agents/skills/mipi-adapter-pcb-design
+git clone https://github.com/ndsl95/EasyEDA-Mipi-Signal-differential-Skill.git .agents/skills/mipi-adapter-pcb-design
 ```
 
 ### 方式二：全局使用（本机所有 Antigravity 项目通用）
@@ -166,11 +166,11 @@ git clone https://github.com/ndsl95/-EDA-Skill.git .agents/skills/mipi-adapter-p
 
 - **Windows**：
   ```powershell
-  git clone https://github.com/ndsl95/-EDA-Skill.git "$env:USERPROFILE\.gemini\config\skills\mipi-adapter-pcb-design"
+  git clone https://github.com/ndsl95/EasyEDA-Mipi-Signal-differential-Skill.git "$env:USERPROFILE\.gemini\config\skills\mipi-adapter-pcb-design"
   ```
 - **macOS / Linux**：
   ```bash
-  git clone https://github.com/ndsl95/-EDA-Skill.git ~/.gemini/config/skills/mipi-adapter-pcb-design
+  git clone https://github.com/ndsl95/EasyEDA-Mipi-Signal-differential-Skill.git ~/.gemini/config/skills/mipi-adapter-pcb-design
   ```
 
 ### 触发提示词示例
