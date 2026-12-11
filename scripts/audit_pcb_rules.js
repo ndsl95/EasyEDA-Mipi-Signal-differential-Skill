@@ -7,13 +7,14 @@
  *
  * Checks performed:
  *  1. MIPI constant trace width (forbids width changes across segments/vias/layers)
- *  2. MIPI strictly paired vias (equal count & drill/pad size for P vs N)
- *  3. MIPI copper length & intra-pair skew
- *  4. Board-wide 90-degree corner scan across ALL copper tracks (Top & Bottom)
- *  5. MIPI clearance to inductor (L1), diode (D1), SW & power/backlight traces +
- *     cross-layer projection crossings under MIPI segments (reference plane check)
- *  6. Silkscreen orientation consistency (flags mixed 90/270 or conflicting angles)
- *  7. Ratlines, DRC status, and current mechanical snapshot (outline + connectors)
+ *  2. MIPI constant intra-pair spacing along parallel coupled trunk segments
+ *  3. MIPI strictly paired vias (equal count & drill/pad size for P vs N)
+ *  4. MIPI copper length & intra-pair skew
+ *  5. Board-wide 90-degree corner scan across ALL copper tracks (Top & Bottom)
+ *  6. MIPI clearance to inductor (L1), diode (D1), SW & power/backlight traces +
+ *     3W inter-pair/signal clearance, 6W CLK advisory clearance & cross-layer crossings
+ *  7. Silkscreen orientation consistency (flags mixed 90/270 or conflicting angles)
+ *  8. Ratlines, DRC status, and current mechanical snapshot (outline + connectors)
  */
 
 const allLines = await eda.pcb_PrimitiveLine.getAll();
@@ -85,7 +86,45 @@ for (const [base, pn] of Object.entries(pairMap)) {
   }
 }
 
-// 2. MIPI Paired Vias & 3. Length / Skew Audit
+// 2. MIPI Constant Intra-Pair Spacing Audit (parallel coupled trunk segments >= 25 mil)
+const mipiSpacingAudit = { pass: true, pairs: {}, violations: [] };
+for (const [base, pn] of Object.entries(pairMap)) {
+  if (!pn.P || !pn.N) continue;
+  const segsP = copperLines.filter(l => l.net === pn.P);
+  const segsN = copperLines.filter(l => l.net === pn.N);
+  const parallelSpacings = [];
+  for (const a of segsP) {
+    const la = Math.hypot(a.ex - a.sx, a.ey - a.sy);
+    if (la < 25.0) continue;
+    const ux = (a.ex - a.sx) / la, uy = (a.ey - a.sy) / la;
+    for (const b of segsN) {
+      if (a.ly !== b.ly) continue;
+      const lb = Math.hypot(b.ex - b.sx, b.ey - b.sy);
+      if (lb < 25.0) continue;
+      const vx = (b.ex - b.sx) / lb, vy = (b.ey - b.sy) / lb;
+      if (Math.abs(ux * vx + uy * vy) < 0.995) continue; // must be parallel
+      // Project b onto a's axis to check parallel overlap >= 25 mil
+      const t1 = (b.sx - a.sx) * ux + (b.sy - a.sy) * uy;
+      const t2 = (b.ex - a.sx) * ux + (b.ey - a.sy) * uy;
+      const ov = Math.min(la, Math.max(t1, t2)) - Math.max(0, Math.min(t1, t2));
+      if (ov < 25.0) continue;
+      const perpCenter = Math.abs((b.sx - a.sx) * (-uy) + (b.sy - a.sy) * ux);
+      const edgeGap = +(perpCenter - (a.w + b.w) / 2).toFixed(2);
+      if (edgeGap >= 0 && edgeGap <= 50.0) parallelSpacings.push(edgeGap);
+    }
+  }
+  const uniqS = [...new Set(parallelSpacings)].sort((a, b) => a - b);
+  const minS = uniqS.length ? uniqS[0] : null;
+  const maxS = uniqS.length ? uniqS[uniqS.length - 1] : null;
+  const deltaS = (minS !== null && maxS !== null) ? +(maxS - minS).toFixed(2) : null;
+  mipiSpacingAudit.pairs[base] = { uniqueTrunkSpacings_mil: uniqS, minS_mil: minS, maxS_mil: maxS, deltaS_mil: deltaS };
+  if (deltaS !== null && deltaS > 2.0) {
+    mipiSpacingAudit.pass = false;
+    mipiSpacingAudit.violations.push(`${base}: intra-pair trunk spacing varies by ${deltaS} mil (${minS}..${maxS} mil)`);
+  }
+}
+
+// 3. MIPI Paired Vias & 4. Length / Skew Audit
 const mipiPairedViaAudit = { pass: true, pairs: {}, violations: [] };
 const mipiLengthAudit = { pairs: {} };
 for (const [base, pn] of Object.entries(pairMap)) {
@@ -112,7 +151,7 @@ for (const [base, pn] of Object.entries(pairMap)) {
   mipiLengthAudit.pairs[base] = { lenP_mil: lP, lenN_mil: lN, intraPairSkew_mil: +Math.abs(lP - lN).toFixed(2) };
 }
 
-// 4. Board-wide 90-degree corner check across ALL copper tracks
+// 5. Board-wide 90-degree corner check across ALL copper tracks
 const rightAngleAudit = { pass: true, count: 0, samples: [] };
 const ptKey = (ly, net, x, y) => `${ly}|${net}|${Math.round(x * 10)}|${Math.round(y * 10)}`;
 const adj = new Map();
@@ -139,7 +178,7 @@ for (const segsAtNode of adj.values()) {
   }
 }
 
-// 5. MIPI Clearance to Inductor / SW / Power Traces & Cross-Layer Projection Crossings
+// 6. MIPI Clearance (Power/Inductor, 3W Signal/Inter-Pair, 6W CLK) & Cross-Layer Reference Crossings
 function ptSegDist(px, py, ax, ay, bx, by) {
   const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
   if (l2 < 1e-9) return Math.hypot(px - ax, py - ay);
@@ -165,6 +204,7 @@ function segSegDist(a, b) {
 }
 
 const mipiSegs = copperLines.filter(l => mipiNetRe.test(l.net));
+const mipiW = mipiSegs.length ? mipiSegs[0].w : 8.0;
 const powerRe = /(VCC|VDD|VLED|LED_K|5V|3V3|SW|BST|LX)/i;
 const inductorNets = new Set();
 const inductorPads = [];
@@ -190,6 +230,7 @@ for (const c of allComps) {
   }
 }
 const powerSegs = copperLines.filter(l => l.net && l.net !== 'GND' && !mipiNetRe.test(l.net) && (powerRe.test(l.net) || inductorNets.has(l.net)));
+const otherSigSegs = copperLines.filter(l => l.net && l.net !== 'GND' && !mipiNetRe.test(l.net) && !powerRe.test(l.net) && !inductorNets.has(l.net));
 
 let minSameLayerPowerClr = Infinity;
 let minSameLayerPair = null;
@@ -208,6 +249,32 @@ for (const ms of mipiSegs) {
     }
   }
 }
+
+// 3W inter-pair / signal clearance & 6W CLK clearance on trunk segments (>= 25 mil to ignore pad exit)
+let minInterPairOrSigClr = Infinity;
+let minInterPairOrSigDetail = null;
+let minClkOtherClr = Infinity;
+let minClkOtherDetail = null;
+const trunkMipiSegs = mipiSegs.filter(s => Math.hypot(s.ex - s.sx, s.ey - s.sy) >= 25.0);
+for (const ms of trunkMipiSegs) {
+  const baseA = ms.net.slice(0, -1);
+  const isClk = /CLK/i.test(baseA);
+  for (const os of [...trunkMipiSegs, ...otherSigSegs]) {
+    if (ms.ly !== os.ly) continue;
+    const isSamePair = mipiNetRe.test(os.net) && os.net.slice(0, -1) === baseA;
+    if (isSamePair || ms.net === os.net) continue;
+    const clr = segSegDist(ms, os) - (ms.w + os.w) / 2;
+    if (clr < minInterPairOrSigClr) {
+      minInterPairOrSigClr = clr;
+      minInterPairOrSigDetail = { mipi: ms.net, other: os.net, ly: ms.ly, clearance_mil: +clr.toFixed(2), ratioW: +(clr / mipiW).toFixed(2) };
+    }
+    if (isClk && clr < minClkOtherClr) {
+      minClkOtherClr = clr;
+      minClkOtherDetail = { clk: ms.net, other: os.net, ly: ms.ly, clearance_mil: +clr.toFixed(2), ratioW: +(clr / mipiW).toFixed(2) };
+    }
+  }
+}
+
 let minInductorPadCenterDist = Infinity;
 let nearestInductorPad = null;
 for (const ms of mipiSegs) {
@@ -220,13 +287,17 @@ for (const ms of mipiSegs) {
   }
 }
 const mipiNoiseAudit = {
-  sameLayerPass_ge20mil: minSameLayerPowerClr >= 20.0,
+  sameLayerPowerPass_ge20mil: minSameLayerPowerClr >= 20.0,
   minSameLayerPowerClearance: minSameLayerPair,
+  interPairOrSignalPass_ge3W: minInterPairOrSigClr >= 3.0 * mipiW,
+  minInterPairOrSignalClearance: minInterPairOrSigDetail,
+  clkClearanceAdvisory_ge6W: minClkOtherClr >= 6.0 * mipiW,
+  minClkClearance: minClkOtherDetail,
   nearestInductorOrDiodePad: nearestInductorPad,
   crossLayerReferencePlaneCrossings: crossLayerUnderMipi,
 };
 
-// 6. Silkscreen Orientation Consistency Audit
+// 7. Silkscreen Orientation Consistency Audit
 const silkByLayer = { L3: new Set(), L4: new Set() };
 const silkTexts = [];
 for (const s of allStrings) {
@@ -247,7 +318,7 @@ const silkscreenAudit = {
   sampleTexts: silkTexts.slice(0, 25).map(t => `${t.text}(${t.rot}°)`),
 };
 
-// 7. Connectivity, DRC & Board Outline Snapshot
+// 8. Connectivity, DRC & Board Outline Snapshot
 const rats = await eda.pcb_Document.getRatlines();
 const drcPass = await eda.pcb_Drc.check(false, false, false);
 const outlines = allPolys
@@ -257,15 +328,19 @@ const outlines = allPolys
 return {
   summary: {
     mipiWidthUniform: mipiWidthAudit.pass,
+    mipiSpacingUniform: mipiSpacingAudit.pass,
     mipiViasPaired: mipiPairedViaAudit.pass,
     noRightAnglesAllTracks: rightAngleAudit.pass,
-    mipiPowerSameLayerGe20mil: mipiNoiseAudit.sameLayerPass_ge20mil,
+    mipiPowerSameLayerGe20mil: mipiNoiseAudit.sameLayerPowerPass_ge20mil,
+    mipiSignalInterPairGe3W: mipiNoiseAudit.interPairOrSignalPass_ge3W,
+    mipiClkGe6WAdvisory: mipiNoiseAudit.clkClearanceAdvisory_ge6W,
     referencePlaneCrossingsCount: crossLayerUnderMipi.length,
     silkscreenUnifiedOrientation: silkscreenAudit.unifiedOrientationPass,
     ratlinesZero: (rats?.total ?? -1) === 0,
     drcPass: drcPass === true,
   },
   mipiWidthAudit,
+  mipiSpacingAudit,
   mipiPairedViaAudit,
   mipiLengthAudit,
   rightAngleAudit,

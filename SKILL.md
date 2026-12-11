@@ -81,24 +81,33 @@ Before editing or auditing, record and verify these concrete inputs:
    - Record effective `h / Er / t / soldermask` assumptions, transmission-line model, param sources, and model validity bounds (`in_range`, Kirschning–Jansen `0.1 <= W/h <= 10`, `0.1 <= S/h <= 10`, `1 <= Er <= 18`). **Never** report solver residual as fabricated PCB impedance accuracy; production builds must be cross-checked against the fab's stackup & impedance calculator.
    - Emitted JS runs all read-only pre-checks before any write, scopes updates strictly to `--layer-keys` (leaving unrelated layer rows untouched), checks existing `minValue`/`maxValue` bounds, verifies full `(name, positiveNet, negativeNet)` and rule read-back, checks `save() === true`, and reports exact `partialChanges` on mid-flight failure.
    - *Conditional rule of thumb*: On 2-layer `1.6 mm` boards, CPWG (`G ≈ 6~10 mil`) is typically acceptable only for short, low/mid **per-lane** rate MIPI (e.g., `<= 300 Mbps/lane`); for `> 500 Mbps/lane`, recommend a 4-layer stackup (`JLC04161H-3313` or `7628`) — never treat this heuristic as a pass/fail gate.
-2. **Strict Constant MIPI Trace Width (严禁 MIPI 线中途或过孔后变线宽)**:
-   - Every segment of every MIPI differential pair (`P` and `N`, across Top and Bottom layers, **before AND after every via**, including fanout and serpentine segments) **MUST** use the **exact same constant trace width** (`W`).
-   - **Strictly forbidden** to start a MIPI trace at e.g. `10 mil` and change to `6 mil` or `8 mil` after passing through a via or mid-route.
-   - Programmatically verified via `scripts/audit_pcb_rules.js`: every `MIPI_*` net must have `uniqueWidths.length === 1` and `width(P) === width(N)` (impedance continuity requires uniform width end-to-end).
-3. **Board-Wide 45° Routing Style**:
+2. **Strict Constant MIPI Width, Intra-Pair Spacing & Coupling Mode (全程等宽等距 + 同层边沿耦合)**:
+   - Every segment of every MIPI differential pair (`P` and `N`, across Top and Bottom layers, **before AND after every via**, including fanout and serpentine segments) **MUST** use the **exact same constant trace width** (`W`). **Strictly forbidden** to start at e.g. `10 mil` and change to `6 mil` or `8 mil` after a via or mid-route.
+   - Maintain **constant intra-pair spacing (`S`)** along the entire coupled trunk (only short, symmetric transitions are allowed right at fine-pitch pad fanout or paired via entry/exit).
+   - Default to **same-layer edge-coupled** differential pairs — do **not** use cross-layer broadside coupling (avoids via/return-path asymmetry and layer-registration sensitivity). Inner-layer stripline is optional only on 6+ layer stackups.
+   - Programmatically verified via `scripts/audit_pcb_rules.js`: `mipiWidthAudit.pass === true` (`uniqueWidths.length === 1`, `width(P) === width(N)`) and `mipiSpacingAudit.pass === true`.
+3. **Obstacle Bypass, 3W/6W Clearance & Zero-Stub Differential Test Points**:
+   - **Same-side obstacle bypass (整对同侧绕行)**: When bypassing vias, pads, or components, route **both P and N together around the same side** — **never** split P and N around opposite sides of an obstacle.
+   - **Tiered clearance (`3W` / `6W`)**: Keep MIPI pairs at **`>= 3W`** edge-to-edge clearance from other signal traces and adjacent MIPI pairs; for high-frequency clock pairs (`MIPI_CLK`), target **`>= 4W~6W`** clearance from other signals (or place GND shielding vias where space is tight).
+   - **Differential test points (禁拉 Stub)**: If test points are placed on MIPI differential traces, place them **in-line and symmetrically directly on the traces** — **never** branch a T-stub off a high-speed differential trace to an offset pad.
+4. **Board-Wide 45° Routing Style**:
    - **Default routing rule**: **ALL traces on the board** (power, backlight, control, touch, MIPI) avoid 90° right-angle corners and overlapping traces, using **45° chamfered corners** (without adding unnecessary vias or breaking high-speed reference planes for low-speed aesthetics).
-4. **Sourced Skew Budget & Stop-Tuning Rule**:
-   - Distinguish **intra-pair P/N skew**, **data-to-clock skew**, **lane-to-lane skew**, and **end-to-end link budget** (host + adapter + FPC + panel).
+5. **Symmetric Fanout, Sourced Skew Budget & Mismatch-End Tuning**:
+   - **Symmetric fanout**: Fan out P/N pads symmetrically wherever connector geometry permits; for staggered dual-row connectors (e.g., `U1`), account for connector internal pin-length differences in the link budget.
+   - Distinguish **intra-pair P/N skew**, **data-to-clock skew**, **lane-to-lane skew**, and **end-to-end link budget** (host + adapter + connector internals + FPC + panel).
    - Default conservative intra-pair target is `<= 5 mil` unless endpoint docs specify otherwise (e.g., ESP32-P4 `<= 10 mil`, TI SN65DPHY440SS `<= 5 mil`); always record the **source** of the limit.
-   - **Once the project skew budget is met, stop tuning** — do **not** add unnecessary serpentines, extra layer transitions, or damage reference planes just to force a display readout to `0.0 mil`. Compensate near the mismatch point and re-check local spacing/coupling.
-5. **Paired Layer Transitions & Minimized Vias**:
-   - Minimize layer transitions where practical. When transitions are required, keep P and N **strictly paired** in via count, drill/pad size, start/end layers, and surrounding reference environment, with nearby **GND return vias**.
-6. **Per-Segment Reference Plane & Return-Path Verification (逐段参考地核验)**:
+   - **Compensate at the mismatch end & stop once budget is met**: Place serpentine tuning **as close as possible to the mismatch-origin end** (if connector-entry space forces mid-trunk tuning, document why and verify local coupling/clearance). Once the project skew budget is met, **stop tuning** — do **not** add unnecessary serpentines, extra layer transitions, or damage reference planes just to force `0.0 mil`.
+6. **Close Paired Layer Transitions & Minimized Vias**:
+   - Minimize layer transitions where practical. When transitions are required, place P and N vias **closely side-by-side** (minimizing via-zone decoupling) with identical via count, drill/pad size, start/end layers, and surrounding reference environment.
+7. **Per-Segment Reference Plane & Return-Path Verification (逐段参考地与跨参考面回流核验)**:
    - Low-speed signals (`LCM_RST`, `VLED_A`, `LED_K`, `TP_*`) must not parallel MIPI closely or cut through the MIPI via corridor; route them via perimeter or unused connector interior space and fill cleared corridors with **GND shielding vias**.
+   - **Layer-transition return path**:
+     - If reference planes before and after transition are **both GND** (2L Top↔Bot GND, 4L GND↔GND), place **GND stitching vias** right next to the paired signal vias.
+     - If a 4-layer transition switches between a **GND plane and a Power plane** (e.g., L2 Power / L3 GND), place a **reference-plane decoupling/return capacitor** (e.g., `0.1 µF` / `10~100 nF` 0402 between that Power net and GND) right beside the transition vias.
    - **For every MIPI segment**, explicitly check:
-     - Signal layer and which GND plane serves as its reference;
+     - Signal layer and which plane serves as its reference;
      - Whether any trace, slot, cutout, or pour clearance on the reference layer crosses underneath (e.g., Bottom `VLED_A`/`LED_K` crossing under Top MIPI segments);
-     - Return-path GND vias at every layer transition;
+     - Return-path GND vias or cross-plane decoupling caps at every layer transition;
      - For CPWG, post-pour coplanar GND gap `G`, continuity, and stitching.
    - Mark any unverified segment item as **`NOT_CHECKED`**.
 
@@ -123,9 +132,9 @@ Before editing or auditing, record and verify these concrete inputs:
 Before declaring completion, run [scripts/audit_pcb_rules.js](./scripts/audit_pcb_rules.js) on the live saved PCB and conclude with this complete evidence report (every item must show measured values and `PASS` / `FAIL` / `NOT_CHECKED` — never omit items or claim pass without live read-back):
 1. **Task Status & Sign-Off Verdict**: Explicitly separate **Task Status** (`TASK_COMPLETED` / `TASK_BLOCKED`) from **Design Sign-Off** (`SIGNED_OFF` / `NOT_SIGNED_OFF`). If any mandatory check is `NOT_CHECKED` or `FAIL`, sign-off MUST be **`NOT_SIGNED_OFF`**.
 2. **Connectivity & DRC**: ratline count, DRC errors/warnings, rule configuration name (in `repair` mode: target fixed / newly introduced / pre-existing out-of-scope).
-3. **MIPI Constant Width & Differential Pairs**: `uniqueWidths` per MIPI net across L1/L2 (must be 1 value, zero width change before/after vias), pair list, P/N lengths, intra-pair & inter-pair skew (with budget source), via counts/sizes/layers.
-4. **Board-Wide 45° Routing & Noise Isolation**: count of 90° corners across ALL tracks (`= 0`), measured min same-layer clearance from MIPI to `L1`/`D1`/`SW`/power traces (`>= 20~30 mil`).
-5. **Reference Plane**: per-segment reference continuity, any cross-layer crossings/splits under MIPI, return-path vias, CPWG `G` status.
+3. **MIPI Constant Width/Spacing & Differential Pairs**: `uniqueWidths` per MIPI net across L1/L2 (1 value, zero width change before/after vias), `uniqueTrunkSpacings_mil` (constant `S`), same-side obstacle bypass, pair list, P/N lengths, intra-pair & inter-pair skew (with budget source), close paired via counts/sizes/layers.
+4. **Board-Wide 45° Routing & Noise/3W/6W Isolation**: count of 90° corners across ALL tracks (`= 0`), measured min same-layer clearance from MIPI to `L1`/`D1`/`SW`/power traces (`>= 20~30 mil`), inter-pair/signal clearance (`>= 3W`), `MIPI_CLK` clearance (`>= 4W~6W` advisory), and zero-stub check for any differential test points.
+5. **Reference Plane & Transition Return Path**: per-segment reference continuity, any cross-layer crossings/splits under MIPI, GND stitching vias (GND↔GND) or cross-plane decoupling caps (GND↔Power) at transitions, CPWG `G` status.
 6. **Impedance**: parameter sources, model, estimated `Zdiff`/`Z0`, validity bounds, and EDA rule read-back status.
 7. **Silkscreen & Teardrops**: orientation angles per side (unified, no `90°`/`270°` mix), keepout off pads/bodies, Pin-1/last-pin markings on all connectors, 6-field display spec block present, teardrop status.
 8. **Mechanical Lock Diff**: before vs. after comparison of board outline and locked connectors (`U1`/`U2`, `0.0 mil` delta).
