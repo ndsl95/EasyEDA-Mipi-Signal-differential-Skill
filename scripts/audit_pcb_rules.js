@@ -7,10 +7,10 @@
  *
  * Checks performed:
  *  1. MIPI constant trace width (forbids width changes across segments/vias/layers)
- *  2. MIPI constant intra-pair spacing along parallel coupled trunk segments
- *  3. MIPI strictly paired vias (equal count & drill/pad size for P vs N)
- *  4. MIPI copper length & intra-pair skew
- *  5. Board-wide 90-degree corner scan across ALL copper tracks (Top & Bottom)
+ *  2. MIPI constant intra-pair spacing & P/N co-layer verification
+ *  3. MIPI strictly paired vias, max <= 4 vias/net, & signal-via-to-GND-via distance (<= 30 mil RK3566 target)
+ *  4. MIPI copper length (< 6000 mil / 6 inch), intra-pair skew & inter-pair skew (<= 36 mil RK3566 budget)
+ *  5. Board-wide right-angle (90°) & acute-angle (< 90°) corner scan across ALL copper tracks
  *  6. MIPI clearance to inductor (L1), diode (D1), SW & power/backlight traces +
  *     3W inter-pair/signal clearance, 6W CLK advisory clearance & cross-layer crossings
  *  7. Silkscreen orientation consistency (flags mixed 90/270 or conflicting angles)
@@ -23,6 +23,8 @@ const allComps = await eda.pcb_PrimitiveComponent.getAll();
 const allPolys = await eda.pcb_PrimitivePolyline.getAll();
 let allStrings = [];
 try { allStrings = await eda.pcb_PrimitiveString.getAll(); } catch {}
+let allPads = [];
+try { allPads = await eda.pcb_PrimitivePad.getAll(); } catch {}
 
 const copperLines = allLines
   .filter(l => l.getState_Layer() === 1 || l.getState_Layer() === 2)
@@ -46,19 +48,57 @@ const vias = allVias.map(v => ({
   d: +(v.getState_Diameter()).toFixed(2),
 }));
 
-// Detect MIPI differential nets and pair them (P/N)
-const mipiNetRe = /(MIPI|DSI).*(P|N)$|^(CLK|D[0-3])(P|N)$/i;
-const mipiNets = [...new Set(copperLines.map(l => l.net).filter(n => mipiNetRe.test(n)))].sort();
+// Robustly pair MIPI differential nets (requires BOTH P & N or + & - counterparts so single-ended
+// nets like MIPI_RSTN / MIPI_EN / MIPI_PEN are never misclassified as differential!)
+const allCopperNets = [...new Set(copperLines.map(l => l.net).filter(Boolean))].sort();
+const netSet = new Set(allCopperNets);
+const mipiKeywordRe = /(MIPI|DSI|^(CLK|D[0-3])([PN+-]|_[PN])$)/i;
 const pairMap = {};
-for (const net of mipiNets) {
-  const base = net.slice(0, -1);
-  const pol = net.slice(-1).toUpperCase();
-  if (!pairMap[base]) pairMap[base] = { P: null, N: null };
-  pairMap[base][pol] = net;
+
+for (const net of allCopperNets) {
+  if (!mipiKeywordRe.test(net)) continue;
+  // Pattern A: trailing P/N or +/- (with optional underscore), e.g. MIPI_CLKP / MIPI_CLKN, DSI_D0_P / DSI_D0_N, MIPI_D0+ / MIPI_D0-
+  const mTail = net.match(/^(.*?)(_?)([PN+-])$/i);
+  if (mTail) {
+    const stem = mTail[1], sep = mTail[2], polRaw = mTail[3].toUpperCase();
+    const isPos = polRaw === 'P' || polRaw === '+';
+    const mateChar = polRaw === 'P' ? 'N' : (polRaw === 'N' ? 'P' : (polRaw === '+' ? '-' : '+'));
+    // Match exact case of suffix char in mate if lowercase was used
+    const actualMateChar = mTail[3] === mTail[3].toLowerCase() ? mateChar.toLowerCase() : mateChar;
+    const mate = `${stem}${sep}${actualMateChar}`;
+    if (netSet.has(mate)) {
+      const baseKey = stem || net.slice(0, -1);
+      if (!pairMap[baseKey]) pairMap[baseKey] = { P: null, N: null };
+      pairMap[baseKey][isPos ? 'P' : 'N'] = net;
+      continue;
+    }
+  }
+  // Pattern B: DP0/DN0 or CLKP0/CLKN0 style, e.g. MIPI_DP0 / MIPI_DN0
+  const mMid = net.match(/^(.*?(?:CLK|D))([PN])(\d+)$/i);
+  if (mMid) {
+    const pre = mMid[1], polRaw = mMid[2].toUpperCase(), idx = mMid[3];
+    const mateChar = polRaw === 'P' ? 'N' : 'P';
+    const actualMateChar = mMid[2] === mMid[2].toLowerCase() ? mateChar.toLowerCase() : mateChar;
+    const mate = `${pre}${actualMateChar}${idx}`;
+    if (netSet.has(mate)) {
+      const baseKey = `${pre}${idx}`;
+      if (!pairMap[baseKey]) pairMap[baseKey] = { P: null, N: null };
+      pairMap[baseKey][polRaw === 'P' ? 'P' : 'N'] = net;
+    }
+  }
 }
 
-// 1. MIPI Constant Trace Width Audit (forbids e.g. 10mil -> 6/8mil after via)
-const mipiWidthAudit = { pass: true, perNet: {}, violations: [] };
+const mipiNetSet = new Set();
+for (const pn of Object.values(pairMap)) {
+  if (pn.P && pn.N) {
+    mipiNetSet.add(pn.P);
+    mipiNetSet.add(pn.N);
+  }
+}
+const mipiNets = [...mipiNetSet].sort();
+
+// 1. MIPI Constant Trace Width & Co-Layer Audit
+const mipiWidthAudit = { pass: true, coLayerPass: true, perNet: {}, violations: [] };
 for (const net of mipiNets) {
   const segs = copperLines.filter(l => l.net === net);
   const uniqueWidths = [...new Set(segs.map(s => s.w))].sort((a, b) => a - b);
@@ -83,6 +123,12 @@ for (const [base, pn] of Object.entries(pairMap)) {
       mipiWidthAudit.pass = false;
       mipiWidthAudit.violations.push(`${base}: P/N width mismatch (${wP[0]} vs ${wN[0]} mil)`);
     }
+    const lyP = Object.keys(mipiWidthAudit.perNet[pn.P]?.byLayer || {}).sort().join(',');
+    const lyN = Object.keys(mipiWidthAudit.perNet[pn.N]?.byLayer || {}).sort().join(',');
+    if (lyP !== lyN) {
+      mipiWidthAudit.coLayerPass = false;
+      mipiWidthAudit.violations.push(`${base}: P and N do not share identical signal layers (${lyP} vs ${lyN})`);
+    }
   }
 }
 
@@ -102,8 +148,7 @@ for (const [base, pn] of Object.entries(pairMap)) {
       const lb = Math.hypot(b.ex - b.sx, b.ey - b.sy);
       if (lb < 25.0) continue;
       const vx = (b.ex - b.sx) / lb, vy = (b.ey - b.sy) / lb;
-      if (Math.abs(ux * vx + uy * vy) < 0.995) continue; // must be parallel
-      // Project b onto a's axis to check parallel overlap >= 25 mil
+      if (Math.abs(ux * vx + uy * vy) < 0.995) continue;
       const t1 = (b.sx - a.sx) * ux + (b.sy - a.sy) * uy;
       const t2 = (b.ex - a.sx) * ux + (b.ey - a.sy) * uy;
       const ov = Math.min(la, Math.max(t1, t2)) - Math.max(0, Math.min(t1, t2));
@@ -124,12 +169,34 @@ for (const [base, pn] of Object.entries(pairMap)) {
   }
 }
 
-// 3. MIPI Paired Vias & 4. Length / Skew Audit
-const mipiPairedViaAudit = { pass: true, pairs: {}, violations: [] };
-const mipiLengthAudit = { pairs: {} };
+// 3. MIPI Paired Vias, Max <= 4 Vias/Net, GND Stitching Via Distance (<= 30 mil RK3566), & 4. Length / Skew
+const gndVias = vias.filter(v => v.net === 'GND');
+const gndPoints = [
+  ...gndVias.map(v => ({ x: v.x, y: v.y, kind: 'via' })),
+  ...allPads.filter(p => (p.getState_Net?.() || '') === 'GND').map(p => ({ x: p.getState_X(), y: p.getState_Y(), kind: 'pad' })),
+];
+
+const mipiPairedViaAudit = {
+  pass: true,
+  maxViasPerNetLe4Pass: true,
+  gndStitchLe30milAdvisory: true,
+  pairs: {},
+  signalViaToNearestGndVia: [],
+  violations: [],
+};
+const mipiLengthAudit = {
+  pairs: {},
+  interPairMaxSkew_mil: 0,
+  interPairLe36milPass: true,
+  maxTotalLen_mil: 0,
+  totalLenLt6000milPass: true,
+};
+
+const pairMeanLens = [];
 for (const [base, pn] of Object.entries(pairMap)) {
-  const vP = pn.P ? vias.filter(v => v.net === pn.P) : [];
-  const vN = pn.N ? vias.filter(v => v.net === pn.N) : [];
+  if (!pn.P || !pn.N) continue;
+  const vP = vias.filter(v => v.net === pn.P);
+  const vN = vias.filter(v => v.net === pn.N);
   const sigP = [...new Set(vP.map(v => `${v.hd}/${v.d}`))].sort();
   const sigN = [...new Set(vN.map(v => `${v.hd}/${v.d}`))].sort();
   mipiPairedViaAudit.pairs[base] = {
@@ -143,16 +210,57 @@ for (const [base, pn] of Object.entries(pairMap)) {
     mipiPairedViaAudit.pass = false;
     mipiPairedViaAudit.violations.push(`${base}: P/N via drill/pad sizes differ (${sigP.join(',')} vs ${sigN.join(',')})`);
   }
+  if (vP.length > 4 || vN.length > 4) {
+    mipiPairedViaAudit.maxViasPerNetLe4Pass = false;
+    mipiPairedViaAudit.violations.push(`${base}: exceeds RK3566 max 4 vias per trace (P=${vP.length}, N=${vN.length})`);
+  }
 
-  const lenOf = net => net
-    ? +copperLines.filter(l => l.net === net).reduce((acc, s) => acc + Math.hypot(s.ex - s.sx, s.ey - s.sy), 0).toFixed(2)
-    : 0;
+  for (const sv of [...vP, ...vN]) {
+    let minGndViaDist = Infinity;
+    for (const gv of gndVias) {
+      const d = Math.hypot(sv.x - gv.x, sv.y - gv.y);
+      if (d < minGndViaDist) minGndViaDist = d;
+    }
+    let minAnyGndDist = minGndViaDist;
+    for (const gp of gndPoints) {
+      const d = Math.hypot(sv.x - gp.x, sv.y - gp.y);
+      if (d < minAnyGndDist) minAnyGndDist = d;
+    }
+    const viaDistRounded = Number.isFinite(minGndViaDist) ? +minGndViaDist.toFixed(1) : null;
+    if (viaDistRounded === null || viaDistRounded > 30.0) {
+      mipiPairedViaAudit.gndStitchLe30milAdvisory = false;
+    }
+    mipiPairedViaAudit.signalViaToNearestGndVia.push({
+      net: sv.net, x: +sv.x.toFixed(1), y: +sv.y.toFixed(1),
+      nearestGndViaCenter_mil: viaDistRounded,
+      nearestGndViaOrPad_mil: Number.isFinite(minAnyGndDist) ? +minAnyGndDist.toFixed(1) : null,
+    });
+  }
+
+  const lenOf = net => +copperLines.filter(l => l.net === net).reduce((acc, s) => acc + Math.hypot(s.ex - s.sx, s.ey - s.sy), 0).toFixed(2);
   const lP = lenOf(pn.P), lN = lenOf(pn.N);
-  mipiLengthAudit.pairs[base] = { lenP_mil: lP, lenN_mil: lN, intraPairSkew_mil: +Math.abs(lP - lN).toFixed(2) };
+  const meanLen = +((lP + lN) / 2).toFixed(2);
+  pairMeanLens.push(meanLen);
+  if (Math.max(lP, lN) > mipiLengthAudit.maxTotalLen_mil) {
+    mipiLengthAudit.maxTotalLen_mil = Math.max(lP, lN);
+  }
+  mipiLengthAudit.pairs[base] = {
+    lenP_mil: lP, lenN_mil: lN, meanLen_mil: meanLen,
+    intraPairSkew_mil: +Math.abs(lP - lN).toFixed(2),
+    rk3566IntraLe12milPass: Math.abs(lP - lN) <= 12.0,
+  };
 }
+if (pairMeanLens.length >= 2) {
+  mipiLengthAudit.interPairMaxSkew_mil = +(Math.max(...pairMeanLens) - Math.min(...pairMeanLens)).toFixed(2);
+  mipiLengthAudit.interPairLe36milPass = mipiLengthAudit.interPairMaxSkew_mil <= 36.0;
+}
+mipiLengthAudit.totalLenLt6000milPass = mipiLengthAudit.maxTotalLen_mil < 6000.0;
 
-// 5. Board-wide 90-degree corner check across ALL copper tracks
-const rightAngleAudit = { pass: true, count: 0, samples: [] };
+// 5. Board-wide right-angle (90°) AND acute-angle (< 90°) corner check across ALL copper tracks
+// Both unit vectors point AWAY from the shared node: interior angle theta has cos(theta) = dot.
+// theta = 180° (straight) => dot = -1.0; theta = 135° (45° chamfer) => dot = -0.707;
+// theta <= ~97° (right angle 90° => dot = 0, acute angle < 90° => dot > 0) => dot > -0.12!
+const cornerAngleAudit = { pass: true, rightOrAcuteCount: 0, samples: [] };
 const ptKey = (ly, net, x, y) => `${ly}|${net}|${Math.round(x * 10)}|${Math.round(y * 10)}`;
 const adj = new Map();
 for (const s of copperLines) {
@@ -168,12 +276,13 @@ for (const s of copperLines) {
 for (const segsAtNode of adj.values()) {
   if (segsAtNode.length !== 2) continue;
   const a = segsAtNode[0], b = segsAtNode[1];
-  const dot = a.dx * b.dx + a.dy * b.dy;
-  if (Math.abs(dot) < 0.12) {
-    rightAngleAudit.pass = false;
-    rightAngleAudit.count++;
-    if (rightAngleAudit.samples.length < 20) {
-      rightAngleAudit.samples.push({ net: a.net, ly: a.ly, x: +a.x.toFixed(1), y: +a.y.toFixed(1) });
+  const dot = Math.max(-1, Math.min(1, a.dx * b.dx + a.dy * b.dy));
+  if (dot > -0.12) {
+    cornerAngleAudit.pass = false;
+    cornerAngleAudit.rightOrAcuteCount++;
+    if (cornerAngleAudit.samples.length < 20) {
+      const deg = +(Math.acos(dot) * 180 / Math.PI).toFixed(1);
+      cornerAngleAudit.samples.push({ net: a.net, ly: a.ly, x: +a.x.toFixed(1), y: +a.y.toFixed(1), interiorAngle_deg: deg });
     }
   }
 }
@@ -203,8 +312,14 @@ function segSegDist(a, b) {
   );
 }
 
-const mipiSegs = copperLines.filter(l => mipiNetRe.test(l.net));
+const mipiSegs = copperLines.filter(l => mipiNetSet.has(l.net));
 const mipiW = mipiSegs.length ? mipiSegs[0].w : 8.0;
+const netToPairBase = {};
+for (const [base, pn] of Object.entries(pairMap)) {
+  if (pn.P) netToPairBase[pn.P] = base;
+  if (pn.N) netToPairBase[pn.N] = base;
+}
+
 const powerRe = /(VCC|VDD|VLED|LED_K|5V|3V3|SW|BST|LX)/i;
 const inductorNets = new Set();
 const inductorPads = [];
@@ -229,8 +344,8 @@ for (const c of allComps) {
     } catch {}
   }
 }
-const powerSegs = copperLines.filter(l => l.net && l.net !== 'GND' && !mipiNetRe.test(l.net) && (powerRe.test(l.net) || inductorNets.has(l.net)));
-const otherSigSegs = copperLines.filter(l => l.net && l.net !== 'GND' && !mipiNetRe.test(l.net) && !powerRe.test(l.net) && !inductorNets.has(l.net));
+const powerSegs = copperLines.filter(l => l.net && l.net !== 'GND' && !mipiNetSet.has(l.net) && (powerRe.test(l.net) || inductorNets.has(l.net)));
+const otherSigSegs = copperLines.filter(l => l.net && l.net !== 'GND' && !mipiNetSet.has(l.net) && !powerRe.test(l.net) && !inductorNets.has(l.net));
 
 let minSameLayerPowerClr = Infinity;
 let minSameLayerPair = null;
@@ -250,19 +365,17 @@ for (const ms of mipiSegs) {
   }
 }
 
-// 3W inter-pair / signal clearance & 6W CLK clearance on trunk segments (>= 25 mil to ignore pad exit)
 let minInterPairOrSigClr = Infinity;
 let minInterPairOrSigDetail = null;
 let minClkOtherClr = Infinity;
 let minClkOtherDetail = null;
 const trunkMipiSegs = mipiSegs.filter(s => Math.hypot(s.ex - s.sx, s.ey - s.sy) >= 25.0);
 for (const ms of trunkMipiSegs) {
-  const baseA = ms.net.slice(0, -1);
+  const baseA = netToPairBase[ms.net];
   const isClk = /CLK/i.test(baseA);
   for (const os of [...trunkMipiSegs, ...otherSigSegs]) {
     if (ms.ly !== os.ly) continue;
-    const isSamePair = mipiNetRe.test(os.net) && os.net.slice(0, -1) === baseA;
-    if (isSamePair || ms.net === os.net) continue;
+    if (ms.net === os.net || netToPairBase[os.net] === baseA) continue;
     const clr = segSegDist(ms, os) - (ms.w + os.w) / 2;
     if (clr < minInterPairOrSigClr) {
       minInterPairOrSigClr = clr;
@@ -328,9 +441,14 @@ const outlines = allPolys
 return {
   summary: {
     mipiWidthUniform: mipiWidthAudit.pass,
+    mipiCoLayerPass: mipiWidthAudit.coLayerPass,
     mipiSpacingUniform: mipiSpacingAudit.pass,
     mipiViasPaired: mipiPairedViaAudit.pass,
-    noRightAnglesAllTracks: rightAngleAudit.pass,
+    mipiMaxViasLe4: mipiPairedViaAudit.maxViasPerNetLe4Pass,
+    mipiGndViaLe30milAdvisory: mipiPairedViaAudit.gndStitchLe30milAdvisory,
+    mipiInterPairLe36milAdvisory: mipiLengthAudit.interPairLe36milPass,
+    mipiTotalLenLt6inch: mipiLengthAudit.totalLenLt6000milPass,
+    noRightOrAcuteAnglesAllTracks: cornerAngleAudit.pass,
     mipiPowerSameLayerGe20mil: mipiNoiseAudit.sameLayerPowerPass_ge20mil,
     mipiSignalInterPairGe3W: mipiNoiseAudit.interPairOrSignalPass_ge3W,
     mipiClkGe6WAdvisory: mipiNoiseAudit.clkClearanceAdvisory_ge6W,
@@ -343,7 +461,7 @@ return {
   mipiSpacingAudit,
   mipiPairedViaAudit,
   mipiLengthAudit,
-  rightAngleAudit,
+  cornerAngleAudit,
   mipiNoiseAudit,
   silkscreenAudit,
   connectivityAndDrc: { ratTotal: rats?.total ?? null, drcPass },
