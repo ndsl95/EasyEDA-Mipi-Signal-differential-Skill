@@ -4,9 +4,10 @@ JLCPCB / EasyEDA Pro V4 PCB Impedance Estimator & Rule Generator
 -----------------------------------------------------------------
 Zero-dependency Python 3 tool for estimating single-ended (Z0) and
 differential (Zdiff) impedance on 2-layer and 4/6-layer JLCPCB stackups
-(Edge-Coupled Microstrip and Edge-Coupled CPWG), generating candidate trace
-width (W) and spacing (S) for target impedance (e.g. 100 Ohm MIPI, 90 Ohm USB,
-50 Ohm SE), enforcing model validity bounds (Kirschning-Jansen / Hammerstad-Jensen),
+(Edge-Coupled Microstrip, Edge-Coupled CPWG, and Inner-Layer Symmetric /
+Asymmetric Stripline), generating candidate trace width (W) and spacing (S)
+for target impedance (e.g. 100 Ohm MIPI, 90 Ohm USB, 50 Ohm SE), enforcing
+model validity bounds (Kirschning-Jansen / Hammerstad-Jensen / Cohn-Wheeler),
 and emitting pre-checked, layer-scoped, read-back-verified EasyEDA Pro V4 Bridge JS.
 """
 
@@ -119,6 +120,21 @@ JLCPCB_PRESETS = {
         "min_s_mil": 3.5,
         "signal_layer": "L1 (Top)",
         "reference_layer": "L2 (Inner1 GND)",
+    },
+    "jlc-6l-3313-inner": {
+        "desc": "JLCPCB 6-Layer 1.6mm JLC06161H-3313 Inner Stripline (L3: 0.1164mm/0.55mm, 0.5oz)",
+        "layers": 6,
+        "board_mm": 1.6,
+        "h_mm": 0.1164,
+        "h2_mm": 0.55,
+        "er": 4.25,
+        "t_mm": 0.0152,
+        "default_mode": "stripline",
+        "default_g_mil": 10.0,
+        "min_w_mil": 3.5,
+        "min_s_mil": 3.5,
+        "signal_layer": "L3 (Inner1)",
+        "reference_layer": "L4 (Inner2 GND/PWR, 0.1164mm) + L2 (Inner1 GND, 0.55mm)",
     },
 }
 
@@ -283,18 +299,97 @@ def cpwg_differential(w: float, s: float, g_cpw: float, h: float, t: float, er: 
     }
 
 
-def check_model_validity(mode: str, kind: str, w_mil: float, s_mil: float, g_mil: float, h_mm: float, er: float):
-    """Check Kirschning-Jansen (0.1<=W/h<=10, 0.1<=S/h<=10, 1<=Er<=18) & Hammerstad-Jensen bounds."""
+def _wheeler_stripline_dw(w: float, bp: float, t: float) -> float:
+    """Wheeler finite-thickness effective width increment for symmetric stripline (bp = 2*h)."""
+    if t <= 0:
+        return 0.0
+    b = bp + t
+    x = min(t / max(b, 1e-9), 0.45)
+    m = 2.0 / (1.0 + (2.0 / 3.0) * (x / (1.0 - x)))
+    inner = (x / (2.0 - x)) ** 2 + ((0.0796 * x) / (w / max(b, 1e-9) + 1.1 * x)) ** m
+    return bp * (x / (math.pi * (1.0 - x))) * (1.0 - 0.5 * math.log(max(inner, 1e-18)))
+
+
+def _stripline_sym_se(w: float, h: float, t: float, er: float) -> float:
+    bp = 2.0 * max(h, 1e-6)
+    weff = w + _wheeler_stripline_dw(w, bp, t)
+    kp = math.tanh(math.pi * weff / (2.0 * bp))
+    return (ETA0 / (4.0 * math.sqrt(er))) / agm_elliptic_k_ratio(kp)
+
+
+def stripline_single_ended(w: float, h1: float, h2: float, t: float, er: float):
+    """Single-ended symmetric or asymmetric inner-layer stripline (no solder mask)."""
+    z1 = _stripline_sym_se(w, h1, t, er)
+    z2 = _stripline_sym_se(w, h2, t, er)
+    z0 = 1.0 / (0.5 / z1 + 0.5 / z2)
+    return z0, er
+
+
+def _stripline_sym_coupled(w: float, s: float, h: float, t: float, er: float):
+    bp = 2.0 * max(h, 1e-6)
+    dw = _wheeler_stripline_dw(w, bp, t)
+    cpl = math.tanh(s / bp)
+    weff = w + 0.5 * dw * (1.0 + cpl)
+    ke = math.tanh(math.pi * weff / (2.0 * bp)) * math.tanh(math.pi * (weff + s) / (2.0 * bp))
+    ko = math.tanh(math.pi * weff / (2.0 * bp)) / math.tanh(math.pi * (weff + s) / (2.0 * bp))
+    ze = (ETA0 / (4.0 * math.sqrt(er))) / agm_elliptic_k_ratio(ke)
+    zo = (ETA0 / (4.0 * math.sqrt(er))) / agm_elliptic_k_ratio(ko)
+    if t > 0 and s > 0:
+        screen = 1.0 / math.cosh(min(50.0, math.pi * s / (2.0 * bp)))
+        y_wall = (math.sqrt(er) / ETA0) * (2.0 * t / s) * screen
+        zo = 1.0 / (1.0 / zo + y_wall)
+    return zo, ze
+
+
+def stripline_differential(w: float, s: float, h1: float, h2: float, t: float, er: float):
+    """Edge-coupled differential symmetric/asymmetric inner-layer stripline (Cohn conformal mapping)."""
+    zo1, ze1 = _stripline_sym_coupled(w, s, h1, t, er)
+    zo2, ze2 = _stripline_sym_coupled(w, s, h2, t, er)
+    z_odd = 1.0 / (0.5 / zo1 + 0.5 / zo2)
+    z_even = 1.0 / (0.5 / ze1 + 0.5 / ze2)
+    z0_se, _ = stripline_single_ended(w, h1, h2, t, er)
+    return {
+        "z_diff": 2.0 * z_odd,
+        "z_odd": z_odd,
+        "z_even": z_even,
+        "z0_se": z0_se,
+        "er_odd": er,
+    }
+
+
+def check_model_validity(
+    mode: str,
+    kind: str,
+    w_mil: float,
+    s_mil: float,
+    g_mil: float,
+    h_mm: float,
+    er: float,
+    h2_mm: float | None = None,
+):
+    """Check Kirschning-Jansen / Hammerstad-Jensen / Cohn-Wheeler model validity bounds."""
     w = w_mil * MIL_TO_MM
     s = s_mil * MIL_TO_MM
-    u = w / max(h_mm, 1e-9)
-    g = s / max(h_mm, 1e-9)
+    h_ref = min(h_mm, h2_mm) if (mode == "stripline" and h2_mm is not None) else h_mm
+    u = w / max(h_ref, 1e-9)
+    g = s / max(h_ref, 1e-9)
     range_violations = []
     notes = []
 
     if not (1.0 <= er <= 18.0):
-        range_violations.append(f"Er={er:.2f} outside Kirschning-Jansen range [1, 18]")
-    if kind == "single" and mode == "microstrip":
+        range_violations.append(f"Er={er:.2f} outside model range [1, 18]")
+    if mode == "stripline":
+        if kind == "single":
+            if not (0.05 <= u <= 20.0):
+                range_violations.append(f"W/h_min={u:.4f} outside Cohn-Wheeler stripline range [0.05, 20]")
+        else:
+            if not (0.1 <= u <= 10.0):
+                range_violations.append(f"W/h_min={u:.4f} outside coupled stripline range [0.1, 10]")
+            if not (0.1 <= g <= 10.0):
+                range_violations.append(f"S/h_min={g:.4f} outside coupled stripline range [0.1, 10]")
+        if h2_mm is not None and abs(h_mm - h2_mm) > 1e-6:
+            notes.append("Asymmetric stripline uses parallel half-space conformal approximation; cross-check with fab 2D field solver for production builds")
+    elif kind == "single" and mode == "microstrip":
         if not (0.05 <= u <= 20.0):
             range_violations.append(f"W/h={u:.4f} outside Hammerstad-Jensen range [0.05, 20]")
     elif kind == "diff":
@@ -314,18 +409,33 @@ def check_model_validity(mode: str, kind: str, w_mil: float, s_mil: float, g_mil
     }
 
 
-def eval_impedance(mode: str, kind: str, w_mil: float, s_mil: float, g_mil: float, h_mm: float, t_mm: float, er: float):
+def eval_impedance(
+    mode: str,
+    kind: str,
+    w_mil: float,
+    s_mil: float,
+    g_mil: float,
+    h_mm: float,
+    t_mm: float,
+    er: float,
+    h2_mm: float | None = None,
+):
     w = w_mil * MIL_TO_MM
     s = s_mil * MIL_TO_MM
     g = g_mil * MIL_TO_MM
+    h2_eff = h2_mm if h2_mm is not None else h_mm
     if kind == "single":
-        if mode == "cpwg":
+        if mode == "stripline":
+            z0, ereff = stripline_single_ended(w, h_mm, h2_eff, t_mm, er)
+        elif mode == "cpwg":
             z0, ereff = cpwg_single_ended(w, g, h_mm, t_mm, er)
         else:
             z0, ereff = microstrip_single_ended(w, h_mm, t_mm, er)
         return {"z0_se": z0, "er_eff": ereff, "primary": z0}
     else:
-        if mode == "cpwg":
+        if mode == "stripline":
+            res = stripline_differential(w, s, h_mm, h2_eff, t_mm, er)
+        elif mode == "cpwg":
             res = cpwg_differential(w, s, g, h_mm, t_mm, er)
         else:
             res = microstrip_differential(w, s, h_mm, t_mm, er)
@@ -344,11 +454,12 @@ def solve_width_for_target(
     er: float,
     min_w_mil: float,
     max_w_mil: float = 40.0,
+    h2_mm: float | None = None,
 ):
     """Bisection solver for trace width W (mil) hitting target impedance."""
     lo, hi = min_w_mil, max_w_mil
-    z_lo = eval_impedance(mode, kind, lo, s_mil, g_mil, h_mm, t_mm, er)["primary"]
-    z_hi = eval_impedance(mode, kind, hi, s_mil, g_mil, h_mm, t_mm, er)["primary"]
+    z_lo = eval_impedance(mode, kind, lo, s_mil, g_mil, h_mm, t_mm, er, h2_mm=h2_mm)["primary"]
+    z_hi = eval_impedance(mode, kind, hi, s_mil, g_mil, h_mm, t_mm, er, h2_mm=h2_mm)["primary"]
 
     clamped = None
     if target_ohm >= z_lo:
@@ -360,7 +471,7 @@ def solve_width_for_target(
     else:
         for _ in range(50):
             mid = 0.5 * (lo + hi)
-            z_mid = eval_impedance(mode, kind, mid, s_mil, g_mil, h_mm, t_mm, er)["primary"]
+            z_mid = eval_impedance(mode, kind, mid, s_mil, g_mil, h_mm, t_mm, er, h2_mm=h2_mm)["primary"]
             if z_mid > target_ohm:
                 lo = mid
             else:
@@ -368,9 +479,9 @@ def solve_width_for_target(
         best_w = 0.5 * (lo + hi)
 
     best_w_rounded = max(min_w_mil, round(best_w, 1))
-    res = eval_impedance(mode, kind, best_w_rounded, s_mil, g_mil, h_mm, t_mm, er)
+    res = eval_impedance(mode, kind, best_w_rounded, s_mil, g_mil, h_mm, t_mm, er, h2_mm=h2_mm)
     raw_residual_pct = (res["primary"] - target_ohm) / target_ohm * 100.0
-    validity = check_model_validity(mode, kind, best_w_rounded, s_mil, g_mil, h_mm, er)
+    validity = check_model_validity(mode, kind, best_w_rounded, s_mil, g_mil, h_mm, er, h2_mm=h2_mm)
     return {
         "w_mil": best_w_rounded,
         "w_mm": round(best_w_rounded * MIL_TO_MM, 4),
@@ -712,10 +823,11 @@ def main():
     p = argparse.ArgumentParser(description="JLCPCB / EasyEDA Pro V4 Impedance Estimator & Rule Generator")
     p.add_argument("--stackup", choices=sorted(JLCPCB_PRESETS.keys()), default="jlc-4l-3313", help="JLCPCB stackup preset")
     p.add_argument("--stackup-json", help="Path to JSON saved from eda.pcb_Layer.getCurrentPhysicalStackingConfiguration()")
-    p.add_argument("--h-mm", type=float, help="Override L1-L2 dielectric height (mm, > 0)")
+    p.add_argument("--h-mm", type=float, help="Override primary dielectric height h1 (mm, > 0)")
+    p.add_argument("--h2-mm", type=float, help="Second reference-plane dielectric height h2 (mm, > 0) for asymmetric stripline; defaults to h_mm")
     p.add_argument("--er", type=float, help="Override dielectric constant Er (> 1)")
-    p.add_argument("--t-oz", type=float, help="Override outer copper weight in oz (> 0, 1oz=0.035mm)")
-    p.add_argument("--mode", choices=["microstrip", "cpwg"], help="Transmission line geometry")
+    p.add_argument("--t-oz", type=float, help="Override copper weight in oz (> 0, 1oz=0.035mm)")
+    p.add_argument("--mode", choices=["microstrip", "cpwg", "stripline"], help="Transmission line geometry")
     p.add_argument("--kind", choices=["diff", "single"], default="diff", help="Differential or single-ended")
     p.add_argument("--target", type=float, default=100.0, help="Target impedance in Ohms (> 0)")
     p.add_argument("--tol-pct", type=float, default=10.0, help="Allowed solver residual tolerance %% (>= 0, default 10%%)")
@@ -739,6 +851,7 @@ def main():
         ("--tol-pct", args.tol_pct),
         ("--tol-mil", args.tol_mil),
         ("--h-mm", args.h_mm),
+        ("--h2-mm", args.h2_mm),
         ("--er", args.er),
         ("--t-oz", args.t_oz),
         ("--w-mil", args.w_mil),
@@ -756,6 +869,8 @@ def main():
         fail_cli(f"--tol-mil must be >= 0 (got {args.tol_mil})", args.json)
     if args.h_mm is not None and args.h_mm <= 0:
         fail_cli(f"--h-mm must be > 0 (got {args.h_mm})", args.json)
+    if args.h2_mm is not None and args.h2_mm <= 0:
+        fail_cli(f"--h2-mm must be > 0 (got {args.h2_mm})", args.json)
     if args.er is not None and args.er <= 1.0:
         fail_cli(f"--er must be > 1.0 (got {args.er})", args.json)
     if args.t_oz is not None and args.t_oz <= 0:
@@ -811,15 +926,31 @@ def main():
         spec["t_mm"] = round(args.t_oz * 0.035, 4)
         param_sources["t_mm"] = "cli_override"
         overrides.append(f"t={args.t_oz}oz")
+    if args.h2_mm is not None:
+        spec["h2_mm"] = args.h2_mm
+        param_sources["h2_mm"] = "cli_override"
+        overrides.append(f"h2={args.h2_mm}mm")
     if overrides:
         spec["desc"] = f"{spec['desc']} [OVERRIDDEN: {', '.join(overrides)}]"
 
     mode = args.mode or spec["default_mode"]
     g_mil = args.g_mil if args.g_mil is not None else spec["default_g_mil"]
+    h2_mm = None
+    if mode == "stripline":
+        if "h2_mm" in spec and spec["h2_mm"] is not None:
+            h2_mm = spec["h2_mm"]
+            if "h2_mm" not in param_sources:
+                param_sources["h2_mm"] = base_source
+        else:
+            h2_mm = spec["h_mm"]
+            param_sources["h2_mm"] = f"symmetric_from_h_mm ({param_sources['h_mm']})"
+        param_sources["soldermask"] = "not_applicable (inner stripline)"
 
     # Validate final merged stackup parameters (covers values loaded from --stackup-json too)
     if not math.isfinite(spec["h_mm"]) or spec["h_mm"] <= 0:
         fail_cli(f"Effective h_mm must be finite and > 0 (got {spec['h_mm']})", args.json)
+    if h2_mm is not None and (not math.isfinite(h2_mm) or h2_mm <= 0):
+        fail_cli(f"Effective h2_mm must be finite and > 0 (got {h2_mm})", args.json)
     if not math.isfinite(spec["er"]) or spec["er"] <= 1.0:
         fail_cli(f"Effective er must be finite and > 1.0 (got {spec['er']})", args.json)
     if not math.isfinite(spec["t_mm"]) or spec["t_mm"] <= 0:
@@ -829,10 +960,11 @@ def main():
 
     effective_params = {
         "h_mm": spec["h_mm"],
+        "h2_mm": h2_mm,
         "er": spec["er"],
         "t_mm": spec["t_mm"],
-        "soldermask_t_mm": SOLDERMASK_T_MM,
-        "soldermask_er": SOLDERMASK_ER,
+        "soldermask_t_mm": 0.0 if mode == "stripline" else SOLDERMASK_T_MM,
+        "soldermask_er": None if mode == "stripline" else SOLDERMASK_ER,
         "signal_layer": spec["signal_layer"],
         "reference_layer": spec["reference_layer"],
         "model": f"{mode}_{args.kind}",
@@ -840,9 +972,9 @@ def main():
 
     if args.w_mil is not None:
         s_mil = args.s_mil if args.s_mil is not None else (6.0 if args.kind == "diff" else 0.0)
-        res = eval_impedance(mode, args.kind, args.w_mil, s_mil, g_mil, spec["h_mm"], spec["t_mm"], spec["er"])
+        res = eval_impedance(mode, args.kind, args.w_mil, s_mil, g_mil, spec["h_mm"], spec["t_mm"], spec["er"], h2_mm=h2_mm)
         raw_residual_pct = (res["primary"] - args.target) / args.target * 100.0
-        validity = check_model_validity(mode, args.kind, args.w_mil, s_mil, g_mil, spec["h_mm"], spec["er"])
+        validity = check_model_validity(mode, args.kind, args.w_mil, s_mil, g_mil, spec["h_mm"], spec["er"], h2_mm=h2_mm)
         within_tol = abs(raw_residual_pct) <= args.tol_pct
         if within_tol and validity["in_range"]:
             fwd_status = "solved"
@@ -879,7 +1011,8 @@ def main():
             print(json.dumps(out, indent=2, ensure_ascii=False))
         else:
             print(f"[{spec['desc']}] mode={mode} ({args.kind}) | status={fwd_status}")
-            print(f"  Effective: h={spec['h_mm']}mm, Er={spec['er']}, t={spec['t_mm']}mm | Ref: {spec['reference_layer']}")
+            h_disp = f"h1={spec['h_mm']}mm, h2={h2_mm}mm" if mode == "stripline" else f"h={spec['h_mm']}mm"
+            print(f"  Effective: {h_disp}, Er={spec['er']}, t={spec['t_mm']}mm | Ref: {spec['reference_layer']}")
             print(f"  W={args.w_mil:.2f} mil ({args.w_mil*MIL_TO_MM:.4f} mm), S={s_mil:.2f} mil, G={g_mil:.2f} mil")
             print(f"  Estimated Z = {out['z_ohm']:.2f} Ohm (target {args.target:.1f} Ohm, solver residual {raw_residual_pct:+.2f}%)")
             if validity["warnings"]:
@@ -899,7 +1032,20 @@ def main():
     for s in spacings:
         if args.kind == "diff" and s < spec["min_s_mil"]:
             continue
-        candidates.append(solve_width_for_target(args.target, mode, args.kind, s, g_mil, spec["h_mm"], spec["t_mm"], spec["er"], spec["min_w_mil"]))
+        candidates.append(
+            solve_width_for_target(
+                args.target,
+                mode,
+                args.kind,
+                s,
+                g_mil,
+                spec["h_mm"],
+                spec["t_mm"],
+                spec["er"],
+                spec["min_w_mil"],
+                h2_mm=h2_mm,
+            )
+        )
 
     if not candidates:
         fail_cli(f"No candidate spacing satisfies fab minimum min_s={spec['min_s_mil']} mil.", args.json)
@@ -947,7 +1093,8 @@ def main():
         print(json.dumps(out, indent=2, ensure_ascii=False))
     else:
         print(f"=== {spec['desc']} | mode={mode} | target={args.target:.1f} Ohm ±{args.tol_pct:.1f}% ({args.kind}) | status={status} ===")
-        print(f"  Effective: h={spec['h_mm']}mm, Er={spec['er']}, t={spec['t_mm']}mm | Ref: {spec['reference_layer']}")
+        h_disp = f"h1={spec['h_mm']}mm, h2={h2_mm}mm" if mode == "stripline" else f"h={spec['h_mm']}mm"
+        print(f"  Effective: {h_disp}, Er={spec['er']}, t={spec['t_mm']}mm | Ref: {spec['reference_layer']}")
         for c in candidates:
             mark = " <-- RECOMMENDED" if c is best else ""
             flags = []

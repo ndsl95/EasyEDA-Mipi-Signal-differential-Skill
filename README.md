@@ -91,7 +91,8 @@
 | `jlc-4l-7628` | 4 层 `1.6 mm` `JLC04161H-7628`（L1-L2 `0.2104 mm`） | 微带线（Microstrip） | `7.1 / 5.0 mil` 或 `8.0 / 6.0 mil` |
 | `jlc-4l-3313` | 4 层 `1.6 mm` `JLC04161H-3313`（L1-L2 `0.0994 mm`） | 微带线（Microstrip） | `4.6 / 5.0 mil` 或 `5.0 / 6.0 mil` |
 | `jlc-4l-2313` | 4 层 `1.6 mm` `JLC04161H-2313`（L1-L2 `0.10 mm`） | 微带线（Microstrip） | `4.6 / 5.0 mil` |
-| `jlc-6l-3313` | 6 层 `1.6 mm` `JLC06161H-3313`（L1-L2 `0.0994 mm`） | 微带线（Microstrip） | `4.6 / 5.0 mil` |
+| `jlc-6l-3313` | 6 层 `1.6 mm` `JLC06161H-3313` 外层（L1-L2 `0.0994 mm`） | 微带线（Microstrip） | `4.6 / 5.0 mil` |
+| `jlc-6l-3313-inner` | 6 层 `1.6 mm` `JLC06161H-3313` 内层 L3（`0.1164 / 0.55 mm`，0.5 oz） | 带状线（Stripline） | `4.5 / 7.0 mil`（`99.77 Ω`，无阻焊影响） |
 
 ### 常用命令示例
 ```bash
@@ -104,11 +105,14 @@ python scripts/calc_impedance.py --stackup jlc-2l-1.6 --target 100 --g-mil 6 --p
 # 3. 已知线宽线距，正向核算当前阻抗 (如 2 层 1.6mm W=8/S=8/G=10 mil)
 python scripts/calc_impedance.py --stackup jlc-2l-1.6 --w-mil 8 --s-mil 8 --g-mil 10
 
-# 4. 估算 90Ω USB 差分 或 50Ω 单端射频/时钟线（单端仅估算，禁止 --emit-easyeda-js）
+# 4. 反算 6 层 3313 内层 L3 非对称带状线（Stripline）100Ω MIPI 差分线宽/线距（或用 --mode stripline --h-mm ... --h2-mm ... 自定义）
+python scripts/calc_impedance.py --stackup jlc-6l-3313-inner --target 100
+
+# 5. 估算 90Ω USB 差分 或 50Ω 单端射频/时钟线（单端仅估算，禁止 --emit-easyeda-js）
 python scripts/calc_impedance.py --stackup jlc-4l-7628 --target 90
 python scripts/calc_impedance.py --stackup jlc-4l-3313 --kind single --target 50
 
-# 5. 直接读取 eda.pcb_Layer.getCurrentPhysicalStackingConfiguration() 导出的叠层 JSON
+# 6. 直接读取 eda.pcb_Layer.getCurrentPhysicalStackingConfiguration() 导出的叠层 JSON
 python scripts/calc_impedance.py --stackup-json stackup.json --target 100 --pairs "MIPI_CLK:MIPI_CLKP:MIPI_CLKN,MIPI_D0:MIPI_D0P:MIPI_D0N,MIPI_D1:MIPI_D1P:MIPI_D1N" --layer-keys "1" --emit-easyeda-js
 ```
 
@@ -144,7 +148,7 @@ python scripts/calc_impedance.py --stackup-json stackup.json --target 100 --pair
 - **低速线让路 + GND 屏蔽地孔围栏**：`LCM_RST` 等低速线借连接器内部空区或板边绕行，腾出的高速走廊布置 GND 缝合/屏蔽地孔。
 
 ### 5. 泪滴、铺铜、0 DRC 与防偷懒全量复核规范
-- **完成前全量脚本复核（严禁只做部分）**：每次完成修改后必须对实时 PCB 执行 [scripts/audit_pcb_rules.js](./scripts/audit_pcb_rules.js)，从实板数据逐项重新核验（MIPI 全程等宽、成对过孔、全板 90° 拐角、MIPI 避让电感/功率线间距、跨层参考地穿越、丝印统一朝向、飞线/DRC 与机械锁定快照），任何适用项不通过必须修完重测，严禁偷懒跳过留给人工 review。
+- **完成前全量脚本复核（严禁只做部分）**：每次完成修改后必须对实时 PCB 执行 [scripts/audit_pcb_rules.js](./scripts/audit_pcb_rules.js)，从实板几何数据逐项重新核验——覆盖**全信号铜层（L1/L2 及内层 L15..L46）与圆弧走线（`PCB_PrimitiveArc` 精确弧长与线宽）**、MIPI 全程等宽等距与同层配对、**障碍物同侧绕行（检测过孔/焊盘刺入 P/N 耦合通道）**、成对过孔（`<= 4` 个/线）与缝合地孔中心距（`<= 30 mil`）、全板 `<= 90°` 直角/锐角拐角、MIPI 避让电感/功率线与 `3W/6W` 间距、跨层参考地穿越与**连续密集过孔槽阻断回流（`>= 3` 个非 GND 过孔近距成排）**、**完整丝印审计（同时覆盖 `PrimitiveString` 文本与元件 `PrimitiveAttribute` 位号旋转一致性、压焊盘/过孔检测、连接器首尾脚标注及 6 项屏幕参数铭牌完整性）**、飞线/DRC 与机械锁定快照；任何适用项不通过必须修完重测，严禁偷懒跳过留给人工 review。
 - **三模式分离（`audit` / `design` / `repair`）**：纯检查/审阅（`audit`）严禁修改规则、加泪滴、改过孔或保存文档；局部修复（`repair`）按修改前后差异独立验收（分别报告目标修复项、新增问题 `=0`、范围外旧问题），避免无故扩大改动范围；新设计与制造交付仍要求整板 `0` 飞线、`0` 错误、`0` 警告。
 - **默认添加泪滴与对称复核**：全部布线完成后（`repair` 遵循本次修复范围）执行默认参数添加泪滴（工具 → 泪滴），并在高速差分区域复核线距与对称性，再进入最终灌铜与 DRC。
 - **铺铜同步与 0 DRC 诚信原则**：顶/底层 GND 铺铜外框同步对齐最新板框并重建铜区；**严禁通过放宽既有规则来获取表面上的 `0 DRC`**。

@@ -64,17 +64,17 @@ Before editing or auditing, record and verify these concrete inputs:
 4. **Compact Outline with Fab Edge Clearance**:
    - Keep board size compact while preserving fab edge clearance (JLCPCB default: `>= 0.30 mm / 11.8 mil`).
 5. **Silkscreen Keepout, Connector Pin Marking, Spec Block & Unified Orientation**:
-   - **Keepout**: Never place silkscreen over pads, vias, or component bodies.
-   - **Unified orientation**: All silkscreen text on the same board side MUST face **one consistent direction** (e.g., all `0°` horizontal); **never** mix `90°` and `270°` rotations.
-   - **Connector Pin-1 & Last-Pin Marking**: Label **`1`** and the **last pin** (e.g., `30`, `31`) cleanly beside every plug-in/FPC connector.
-   - **Display Parameter Block**: On an open blank silkscreen area, add: **屏幕尺寸**、**屏幕驱动 IC**、**分辨率**、**多少 Pin 转多少 Pin**、**是否需要外接信号**、**是否需要外接供电及电压（多少 V）**.
+   - **Keepout**: Never place silkscreen over pads, vias, or component bodies (`silkscreenAudit.noPadOrViaOverlapPass`).
+   - **Unified orientation**: All visible silkscreen text **and component designator attributes (`PCB_PrimitiveAttribute`: `R1/C1/U1`)** on the same board side MUST face **one consistent direction** (e.g., all `0°` horizontal); **never** mix `90°` and `270°` rotations (`silkscreenAudit.unifiedOrientationPass`).
+   - **Connector Pin-1 & Last-Pin Marking**: Label **`1`** and the **last pin** (e.g., `30`, `31`) cleanly beside every plug-in/FPC connector (`silkscreenAudit.connectorPinMarksPass`).
+   - **Display Parameter Block**: On an open blank silkscreen area, add all 6 fields (`silkscreenAudit.displaySpecBlockAudit.all6Present`): **屏幕尺寸**、**屏幕驱动 IC**、**分辨率**、**多少 Pin 转多少 Pin**、**是否需要外接信号**、**是否需要外接供电及电压（多少 V）**.
 
 ---
 
 ## 3. Impedance Estimation & MIPI Routing Rules
 
 1. **Impedance Estimation & Candidate Sizing (先估算再配置，不将残差当成品精度)**:
-   - Run [scripts/calc_impedance.py](./scripts/calc_impedance.py) to generate **impedance estimates and candidate `W / S / G`** from the live stackup (`getCurrentPhysicalStackingConfiguration()`, EDA v4.2+) or matching JLCPCB preset, passing the exact full pair list verified against the project's lane count and explicit target layer keys (`--layer-keys`):
+   - Run [scripts/calc_impedance.py](./scripts/calc_impedance.py) to generate **impedance estimates and candidate `W / S / G`** (supporting outer-layer `microstrip`, 2-layer `cpwg`, and 6+ layer inner-layer symmetric/asymmetric `stripline` via `--mode stripline [--h2-mm ...]` or preset `jlc-6l-3313-inner`) from the live stackup (`getCurrentPhysicalStackingConfiguration()`, EDA v4.2+) or matching JLCPCB preset, passing the exact full pair list verified against the project's lane count and explicit target layer keys (`--layer-keys`):
      ```bash
      python scripts/calc_impedance.py --stackup jlc-4l-3313 --target 100 --pairs "MIPI_CLK:MIPI_CLKP:MIPI_CLKN,MIPI_D0:MIPI_D0P:MIPI_D0N,MIPI_D1:MIPI_D1P:MIPI_D1N" --layer-keys "1" --emit-easyeda-js
      ```
@@ -83,10 +83,10 @@ Before editing or auditing, record and verify these concrete inputs:
    - Emitted JS runs all read-only pre-checks before any write, scopes updates strictly to `--layer-keys` (leaving unrelated layer rows untouched), checks existing `minValue`/`maxValue` bounds, verifies full `(name, positiveNet, negativeNet)` and rule read-back, checks `save() === true`, and reports exact `partialChanges` on mid-flight failure.
    - *Conditional rule of thumb*: On 2-layer `1.6 mm` boards, CPWG (`G ≈ 6~10 mil`) is typically acceptable only for short, low/mid **per-lane** rate MIPI (e.g., `<= 300 Mbps/lane`); for `> 500 Mbps/lane`, recommend a 4-layer stackup (`JLC04161H-3313` or `7628`) — never treat this heuristic as a pass/fail gate.
 2. **Strict Constant MIPI Width, Fixed Spacing, Co-Layer & Edge Coupling (全程同层等宽等距)**:
-   - Every segment of every MIPI differential pair (`P` and `N`, across Top and Bottom layers, **before AND after every via**, including fanout and serpentine segments) **MUST** use the **exact same constant trace width** (`W`). **Strictly forbidden** to start at e.g. `10 mil` and change to `6 mil` or `8 mil` after a via or mid-route.
+   - Every segment and arc (`PCB_PrimitiveLine` + `PCB_PrimitiveArc`) of every MIPI differential pair (`P` and `N`, across Top `L1`, Bottom `L2`, and all inner signal layers `L15..L46`, **before AND after every via**, including fanout and serpentine segments) **MUST** use the **exact same constant trace width** (`W`). **Strictly forbidden** to start at e.g. `10 mil` and change to `6 mil` or `8 mil` after a via or mid-route.
    - Keep P and N on the **exact same signal layer** for every coupled segment (never route P on Top while N runs in parallel on Bottom), and maintain **fixed intra-pair spacing (`S`)** along the coupled trunk (only short, symmetric transitions allowed at fine-pitch pad fanout or paired via entry/exit).
-   - Default to **same-layer edge-coupled** differential pairs (`100 Ω ±10%` target) — do **not** use cross-layer broadside coupling. Inner-layer stripline is optional only on 6+ layer stackups.
-   - Programmatically verified via `scripts/audit_pcb_rules.js`: `mipiWidthAudit.pass`, `mipiWidthAudit.coLayerPass`, and `mipiSpacingAudit.pass`.
+   - Default to **same-layer edge-coupled** differential pairs (`100 Ω ±10%` target) — do **not** use cross-layer broadside coupling. Inner-layer stripline (`--mode stripline` / `jlc-6l-3313-inner`) is supported for 6+ layer stackups.
+   - Programmatically verified via `scripts/audit_pcb_rules.js`: `mipiWidthAudit.pass`, `mipiWidthAudit.coLayerPass`, `mipiSpacingAudit.pass`, and `mipiSpacingAudit.sameSideObstacleBypassPass`.
 3. **Obstacle Bypass, 3W/6W + Ground Guard Isolation & Zero-Stub Differential Test Points**:
    - **Same-side obstacle bypass (整对同侧绕行)**: When bypassing vias, pads, or components, route **both P and N together around the same side** — **never** split P and N around opposite sides of an obstacle.
    - **Tiered clearance (`>= 3W` / `6W`) & Ground Guard**: Keep MIPI pairs at **`>= 3W`** edge-to-edge clearance from other signal traces and adjacent MIPI pairs; **where space permits, route ground copper / stitched ground guard traces between adjacent MIPI pairs and other signals**. For high-frequency clock pairs (`MIPI_CLK`), target **`>= 4W~6W`** clearance (or add GND shielding vias where tight).
@@ -137,11 +137,11 @@ Before editing or auditing, record and verify these concrete inputs:
 Before declaring completion, run [scripts/audit_pcb_rules.js](./scripts/audit_pcb_rules.js) on the live saved PCB and conclude with this complete evidence report (every item must show measured values and `PASS` / `FAIL` / `NOT_CHECKED` — never omit items or claim pass without live read-back):
 1. **Task Status & Sign-Off Verdict**: Explicitly separate **Task Status** (`TASK_COMPLETED` / `TASK_BLOCKED`) from **Design Sign-Off** (`SIGNED_OFF` / `NOT_SIGNED_OFF`). If any mandatory check is `NOT_CHECKED` or `FAIL`, sign-off MUST be **`NOT_SIGNED_OFF`**.
 2. **Connectivity & DRC**: ratline count, DRC errors/warnings, rule configuration name (in `repair` mode: target fixed / newly introduced / pre-existing out-of-scope).
-3. **MIPI Constant Width/Spacing, Co-Layer & Differential Pairs**: `uniqueWidths` per MIPI net across L1/L2 (1 value, zero width change before/after vias), `coLayerPass`, `uniqueTrunkSpacings_mil` (constant `S`), same-side obstacle bypass, pair list, P/N lengths (`< 6000 mil` / 6 inch full-link budget), intra-pair skew (`<= 5 mil` local default / `<= 12 mil` RK3566) & inter-pair skew (`<= 36 mil` RK3566), close paired via counts (`<= 4` vias/net), and signal-via-to-GND-via center distance (`<= 30 mil` RK3566 target).
+3. **MIPI Constant Width/Spacing, Co-Layer & Differential Pairs**: `uniqueWidths` per MIPI net across all copper layers (`L1/L2/L15..L46`) and arcs (1 value, zero width change before/after vias), `coLayerPass`, `uniqueTrunkSpacings_mil` (constant `S`), `sameSideObstacleBypassPass` (no via/pad splitting P/N), pair list, exact P/N copper lengths including arcs (`< 6000 mil` / 6 inch full-link budget), intra-pair skew (`<= 5 mil` local default / `<= 12 mil` RK3566) & inter-pair skew (`<= 36 mil` RK3566), close paired via counts (`<= 4` vias/net), and signal-via-to-GND-via center distance (`<= 30 mil` RK3566 target).
 4. **Board-Wide Obtuse/Arc Routing & Noise/3W/6W Isolation**: count of `<= 90°` right/acute corners across ALL tracks (`= 0`), measured min same-layer clearance from MIPI to `L1`/`D1`/`SW`/power traces (`>= 20~30 mil`), inter-pair/signal clearance (`>= 3W`, plus ground guard if space permits), `MIPI_CLK` clearance (`>= 4W~6W` advisory), and zero-stub check for any differential test points.
-5. **Reference Plane & Transition Return Path**: per-segment reference continuity, absence of continuous via rows slotting the GND plane, any cross-layer crossings/splits under MIPI, symmetric GND stitching vias (`<= 30 mil` target for GND↔GND) or cross-plane decoupling caps (GND↔Power) at transitions, CPWG `G` status.
-6. **Impedance**: parameter sources, model, estimated `Zdiff`/`Z0`, validity bounds, and EDA rule read-back status.
-7. **Silkscreen & Teardrops**: orientation angles per side (unified, no `90°`/`270°` mix), keepout off pads/bodies, Pin-1/last-pin markings on all connectors, 6-field display spec block present, teardrop status.
+5. **Reference Plane & Transition Return Path**: per-segment reference continuity, `noViaSlotBlockingRefPass` (absence of `>= 3` continuous dense non-GND vias slotting the GND plane), any cross-layer crossings/splits under MIPI, symmetric GND stitching vias (`<= 30 mil` target for GND↔GND) or cross-plane decoupling caps (GND↔Power) at transitions, CPWG `G` status.
+6. **Impedance**: parameter sources, model (`microstrip` / `cpwg` / `stripline`), estimated `Zdiff`/`Z0`, validity bounds, and EDA rule read-back status.
+7. **Silkscreen & Teardrops**: orientation angles per side across both strings and component designator attributes (`unifiedOrientationPass`, no `90°`/`270°` mix), pad/via keepout (`noPadOrViaOverlapPass`), Pin-1/last-pin markings (`connectorPinMarksPass`), 6-field display spec block (`displaySpecBlockAudit.all6Present`), teardrop status.
 8. **Mechanical Lock Diff**: before vs. after comparison of board outline and locked connectors (`U1`/`U2`, `0.0 mil` delta).
 9. **Visual Inspection**: full-board & key local screenshots checked via `read_file`.
 10. **Unfinished / `NOT_CHECKED` / `FAIL`**: explicit list with reasons.
